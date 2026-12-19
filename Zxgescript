@@ -52,6 +52,7 @@ if not ScreenGui.Parent then ScreenGui.Parent = playerGui end
 local Config = {
     AutoGrabGun = false, WallCheck = false, SilentAim = false, Triggerbot = false,
     CrosshairEnabled = false,
+    InstaReload = false,
     EspOutline = false, EspFullBody = false, EspName = false, EspTracers = false,
     AutofarmCoins = false, CoinTeleportRange = 15,
     AntiFling = true, Noclip = false, InfJump = false, Fly = false, FlySpeed = 50, GodMode = false,
@@ -95,7 +96,8 @@ local Colors = {
     ControlBg = Color3.fromRGB(25, 25, 29),
     MinimizeYellow = Color3.fromRGB(250, 204, 21),
     MinimizeYellowStroke = Color3.fromRGB(160, 128, 10),
-    MinimizeYellowText = Color3.fromRGB(20, 20, 22)
+    MinimizeYellowText = Color3.fromRGB(20, 20, 22),
+    ScrollBar = Color3.fromRGB(90, 90, 98)
 }
 
 local function resolveBackground()
@@ -387,8 +389,9 @@ NavScroll.Size = UDim2.new(1, -12, 1, -112)
 NavScroll.Position = UDim2.new(0, 6, 0, 50)
 NavScroll.BackgroundTransparency = 1
 NavScroll.BorderSizePixel = 0
-NavScroll.ScrollBarThickness = 2
-NavScroll.ScrollBarImageColor3 = Colors.Border
+NavScroll.ScrollBarThickness = 6
+NavScroll.ScrollBarImageColor3 = Colors.ScrollBar
+NavScroll.ScrollBarImageTransparency = 0.2
 NavScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
 NavScroll.ZIndex = 102
 
@@ -595,8 +598,9 @@ local function createPage(name)
     scroll.Size = UDim2.new(1, 0, 1, 0)
     scroll.BackgroundTransparency = 1
     scroll.BorderSizePixel = 0
-    scroll.ScrollBarThickness = 2
-    scroll.ScrollBarImageColor3 = Colors.Border
+    scroll.ScrollBarThickness = 6
+    scroll.ScrollBarImageColor3 = Colors.ScrollBar
+    scroll.ScrollBarImageTransparency = 0.2
     scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
     scroll.Visible = false
     scroll.ZIndex = 25
@@ -861,7 +865,7 @@ local function createRow(pageName, title, desc, kind, callback, def, order, opts
     return row
 end
 
--- GAMEPLAY LOGIC (V27 unchanged)
+-- GAMEPLAY LOGIC
 local function getRole(p)
     local char = p.Character
     local backpack = p:FindFirstChild("Backpack")
@@ -880,6 +884,36 @@ local function getRole(p)
     return check(char) or check(backpack) or "Innocent"
 end
 
+-- Role stabilization — stops ESP name/color blink when a tool is mid-equip
+local RoleCache = {}
+local RoleMismatchStreak = {}
+
+local function getStableRole(p)
+    local raw = getRole(p)
+    local cached = RoleCache[p]
+    if cached == nil then
+        RoleCache[p] = raw
+        RoleMismatchStreak[p] = 0
+        return raw
+    end
+    if raw ~= cached then
+        RoleMismatchStreak[p] = (RoleMismatchStreak[p] or 0) + 1
+        if RoleMismatchStreak[p] >= 4 then
+            RoleCache[p] = raw
+            RoleMismatchStreak[p] = 0
+            return raw
+        end
+        return cached
+    end
+    RoleMismatchStreak[p] = 0
+    return cached
+end
+
+Players.PlayerRemoving:Connect(function(p)
+    RoleCache[p] = nil
+    RoleMismatchStreak[p] = nil
+end)
+
 local function getMurderer()
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer and getRole(p) == "Murderer" then return p end
@@ -890,6 +924,14 @@ local function getSheriff()
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer and (getRole(p) == "Sheriff" or getRole(p) == "Hero") then return p end
     end
+end
+
+local function getPlayerNames()
+    local names = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then table.insert(names, p.Name) end
+    end
+    return names
 end
 
 local function getMyTool(keyword)
@@ -947,6 +989,7 @@ local function executeKill(target)
             pcall(function() handleTouched:FireServer(tHrp) end)
         end
     else
+        -- Sheriff / Hero / Innocent with gun: follow + slow + auto-shoot until dead
         local gun = getMyTool("gun")
         if not gun then return end
         ensureEquipped(gun)
@@ -958,22 +1001,88 @@ local function executeKill(target)
         local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
         if not myHrp then return end
 
-        local standCF = CFrame.lookAt(
-            tHrp.Position + (tHrp.CFrame.LookVector * -6) + Vector3.new(0, 2, 0),
-            tHrp.Position
-        )
-        pcall(function() myHrp.CFrame = standCF end)
-        task.wait(0.06)
+        local running = true
 
-        for i = 1, 5 do
+        -- Camera follows murderer each frame
+        local aimConn = RunService.RenderStepped:Connect(function()
+            if not running then return end
+            local tC = target.Character
+            if not tC then running = false return end
+            local tHead = tC:FindFirstChild("Head") or tC:FindFirstChild("HumanoidRootPart")
+            if not tHead then return end
+            Camera.CFrame = CFrame.lookAt(Camera.CFrame.Position, tHead.Position)
+        end)
+
+        -- Auto-position + auto-shoot loop
+        task.spawn(function()
+            while running do
+                local tC = target.Character
+                if not tC then break end
+                local hum = tC:FindFirstChildOfClass("Humanoid")
+                if not hum or hum.Health <= 0 then break end
+                local tHead = tC:FindFirstChild("Head") or tC:FindFirstChild("HumanoidRootPart")
+                if not tHead then break end
+
+                -- Stay close behind murderer so gun stays in range
+                local c = LocalPlayer.Character
+                local hrp = c and c:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    local behind = tHead.CFrame.LookVector * -5
+                    local standPos = tHead.Position + behind + Vector3.new(0, 2, 0)
+                    if (hrp.Position - standPos).Magnitude > 3 then
+                        pcall(function() hrp.CFrame = CFrame.lookAt(standPos, tHead.Position) end)
+                    end
+                end
+
+                -- Continuous shoot — each accepted hit stuns/slows murderer
+                for i = 1, 4 do
+                    if not running then break end
+                    local tH = target.Character and (target.Character:FindFirstChild("Head") or target.Character:FindFirstChild("HumanoidRootPart"))
+                    if not tH then break end
+                    pcall(function() shoot:FireServer(handle.CFrame, tH.CFrame) end)
+                end
+                task.wait(0.08)
+            end
+        end)
+
+        -- Wait until murderer dies or timeout
+        local t0 = tick()
+        while tick() - t0 < 12 do
             if not target.Character or not target.Character.Parent then break end
-            local tHead = target.Character:FindFirstChild("Head") or target.Character:FindFirstChild("HumanoidRootPart")
-            if not tHead then break end
-            pcall(function() shoot:FireServer(handle.CFrame, tHead.CFrame) end)
-            task.wait(0.04)
+            local hum = target.Character:FindFirstChildOfClass("Humanoid")
+            if not hum or hum.Health <= 0 then break end
+            task.wait(0.05)
         end
+        running = false
+        if aimConn then aimConn:Disconnect() end
     end
 end
+
+-- INSTA RELOAD — spam reload remote + refill any ammo value on the gun
+task.spawn(function()
+    while task.wait(0.05) do
+        if Config.InstaReload then
+            local gun = getMyTool("gun")
+            if gun then
+                local reloadNames = { "Reload", "ServerReload", "ReloadGun", "ReloadEvent" }
+                for _, rn in ipairs(reloadNames) do
+                    local r = gun:FindFirstChild(rn, true)
+                    if r and r:IsA("RemoteEvent") then
+                        pcall(function() r:FireServer() end)
+                    end
+                end
+                for _, child in ipairs(gun:GetDescendants()) do
+                    if child:IsA("IntValue") or child:IsA("NumberValue") then
+                        local n = child.Name:lower()
+                        if n:find("ammo") or n:find("bullet") or n:find("clip") or n:find("mag") then
+                            pcall(function() child.Value = 999 end)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end)
 
 local function killAll()
     local role = getRole(LocalPlayer)
@@ -1373,7 +1482,7 @@ task.spawn(function()
     while task.wait(0.1) do
         for _, p in ipairs(Players:GetPlayers()) do
             if p ~= LocalPlayer and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then
-                local role = getRole(p)
+                local role = getStableRole(p)
                 local color = role == "Murderer" and Color3.fromRGB(255, 50, 50)
                     or role == "Sheriff" and Color3.fromRGB(50, 150, 255)
                     or Color3.fromRGB(255, 255, 255)
@@ -1764,22 +1873,23 @@ createRow("Combat", "Auto Grab Gun", "Teleports you to dropped gun and picks it 
 createRow("Combat", "Wall Check", "Check line-of-sight state before combat actions", "Toggle", function(v) Config.WallCheck = v end, Config.WallCheck, 3)
 createRow("Combat", "Silent Aim", "Guides cursor toward murderer head position", "Toggle", function(v) Config.SilentAim = v end, Config.SilentAim, 4)
 createRow("Combat", "Triggerbot", "Clicks automatically when crosshair hovers murderer head", "Toggle", function(v) Config.Triggerbot = v end, Config.Triggerbot, 5)
+createRow("Combat", "Insta Reload", "Spams gun reload remote + refills ammo on every tick", "Toggle", function(v) Config.InstaReload = v end, Config.InstaReload, 6)
 
-addSection("Combat", "Kill Actions", 6)
+addSection("Combat", "Kill Actions", 7)
 createRow("Combat", "Kill Murderer", "Gun.Shoot / Knife HandleTouched on murderer", "Button", function()
     if not requireRound() then return end
     local m = getMurderer()
     if m then executeKill(m) else Notify("Kill Target", "No murderer found.", false) end
-end, nil, 7, { buttonText = "Kill M" })
+end, nil, 8, { buttonText = "Kill M" })
 createRow("Combat", "Kill Sheriff", "Gun.Shoot / Knife HandleTouched on sheriff/hero", "Button", function()
     if not requireRound() then return end
     local s = getSheriff()
     if s then executeKill(s) else Notify("Kill Target", "No sheriff found.", false) end
-end, nil, 8, { buttonText = "Kill S" })
+end, nil, 9, { buttonText = "Kill S" })
 createRow("Combat", "Kill All", "Kill all alive players", "Button", function()
     if not requireRound() then return end
     killAll()
-end, nil, 9, { buttonText = "Kill All" })
+end, nil, 10, { buttonText = "Kill All" })
 
 addSection("Crosshair", "Center Reticle", 1)
 local crosshairFrame = Instance.new("Frame", ScreenGui)
@@ -1839,13 +1949,6 @@ createRow("Fling & Teleport", "Teleport to Sheriff", "Move to sheriff/hero root 
     end
 end, nil, 5, { buttonText = "TP Sheriff" })
 
-local function getPlayerNames()
-    local names = {}
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= LocalPlayer then table.insert(names, p.Name) end
-    end
-    return names
-end
 createRow("Fling & Teleport", "Target Player", "Cycle through players in the server", "Selector", function(name) Config.SelectedPlayer = name end, nil, 6, { getValues = getPlayerNames })
 createRow("Fling & Teleport", "Kill Selected Target", "Execute kill on selected player", "Button", function()
     if not requireRound() then return end
